@@ -1327,7 +1327,10 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
 
                     if (env.CHANGE_ID) {
 
-                        updateJenkinsGitHubStatus(
+                        // reportFinalJenkinsStatus (not updateJenkinsGitHubStatus):
+                        // re-posts after ~25s so the plugin's generic
+                        // "This commit looks good" does not replace our message/link
+                        reportFinalJenkinsStatus(
                             'success',
                             env.UNIT_TESTS_NOT_REQUIRED == 'true' ?
                                 'Jenkins PR validation passed (unit tests not required: no code files changed)' :
