@@ -12,6 +12,27 @@ def call(Map config = [:]) {
     def PYTHON_TEST_PATTERN = '(?:.*/)?(?:test_[^/]+|[^/]+_test)\\.py'
 
     /*
+     * Files whose changes never need unit tests.
+     * If EVERY file changed in the PR matches one of these, the
+     * "unit tests must be added/modified" rule and the test run are skipped.
+     * SonarQube still runs as usual.
+     * Anything not listed counts as code, so tests stay mandatory.
+     * A repo can add more via config.extraNoTestPatterns (same regex style).
+     */
+    def NO_TEST_PATTERNS = [
+        '(?i)(?:.*/)?(?:README|CHANGELOG|LICENSE)(?:\\.[a-z]+)?',
+        '(?i)(?:.*/)?docs?/.*',
+        '(?i).*\\.(?:md|adoc|rst|png|jpe?g|gif|svg|ico)',
+        '(?:.*/)?\\.(?:gitignore|gitattributes|dockerignore)',
+        '\\.github/.*',
+        'CODEOWNERS',
+        'Jenkinsfile',
+        'build\\.sh',
+        '(?:.*/)?Dockerfile(?:\\..+)?',
+        '(?:helm|helm_charts|kubernetes|k8s|deploy)/.*'
+    ] + (config.extraNoTestPatterns ?: [])
+
+    /*
      * Shared cache directories on the Jenkins agent.
      * They survive between builds and are what makes reruns fast.
      */
@@ -345,10 +366,31 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
     /*
      * Return the test files added/modified in this PR (matching `pattern`).
      * Fails the PR if there are none.
+     *
+     * Exception: if every changed file matches NO_TEST_PATTERNS
+     * (docs, images, Jenkinsfile, Dockerfile, helm, ...), unit tests are
+     * not required: returns [] and the caller skips the test run.
      */
     def requireChangedTests = { String label, String pattern ->
 
         fetchTargetAndListChanges()
+
+        def allChanged = sh(
+            script: "git diff --name-only origin/${env.CHANGE_TARGET}...HEAD",
+            returnStdout: true
+        ).trim()
+
+        def codeFiles = filesNeedingTests(allChanged, NO_TEST_PATTERNS)
+
+        if (allChanged && !codeFiles) {
+            env.UNIT_TESTS_NOT_REQUIRED = 'true'
+            report.testResult = 'not required (only non-code files changed)'
+            echo "Only non-code files changed in this PR. ${label} unit tests are not required."
+            return []
+        }
+
+        echo "Files that need ${label} unit tests:"
+        echo "${codeFiles.join('\n')}"
 
         def changed = sh(
             script: "git diff --name-only --diff-filter=AM origin/${env.CHANGE_TARGET}...HEAD",
@@ -821,38 +863,52 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
 
                                     def testFiles = requireChangedTests('Java', JAVA_TEST_PATTERN)
 
-                                    /*
-                                     * src/test/java/com/example/UserServiceTest.java
-                                     *   -> com.example.UserServiceTest
-                                     */
-                                    def javaTestClasses = testFiles
-                                        .collect {
-                                            it.replaceFirst('^.*?src/test/java/', '')
-                                              .replaceFirst('\\.java$', '')
-                                              .replace('/', '.')
-                                        }
-                                        .join(',')
+                                    if (testFiles) {
 
-                                    echo "Java tests selected for execution: ${javaTestClasses}"
+                                        /*
+                                         * src/test/java/com/example/UserServiceTest.java
+                                         *   -> com.example.UserServiceTest
+                                         */
+                                        def javaTestClasses = testFiles
+                                            .collect {
+                                                it.replaceFirst('^.*?src/test/java/', '')
+                                                  .replaceFirst('\\.java$', '')
+                                                  .replace('/', '.')
+                                            }
+                                            .join(',')
 
-                                    /*
-                                     * Single Maven run: compile + only the PR's
-                                     * tests + jacoco report. Sonar then reuses
-                                     * target/ instead of re-running the tests.
-                                     */
-                                    def mavenStatus = runAndCapture('java', """
-                                        export JAVA_HOME=/var/lib/jenkins/jdk-17.0.12
-                                        export PATH="\$JAVA_HOME/bin:\$PATH"
+                                        echo "Java tests selected for execution: ${javaTestClasses}"
 
-                                        java -version
+                                        /*
+                                         * Single Maven run: compile + only the PR's
+                                         * tests + jacoco report. Sonar then reuses
+                                         * target/ instead of re-running the tests.
+                                         */
+                                        def mavenStatus = runAndCapture('java', """
+                                            export JAVA_HOME=/var/lib/jenkins/jdk-17.0.12
+                                            export PATH="\$JAVA_HOME/bin:\$PATH"
 
-                                        /var/lib/jenkins/apache-maven-3.8.8/bin/mvn -B -ntp \
-                                          clean verify \
-                                          -Dtest="${javaTestClasses}" \
-                                          -Djacoco.haltOnFailure=false
-                                    """)
+                                            java -version
 
-                                    checkTestResult('Java', mavenStatus)
+                                            /var/lib/jenkins/apache-maven-3.8.8/bin/mvn -B -ntp \
+                                              clean verify \
+                                              -Dtest="${javaTestClasses}" \
+                                              -Djacoco.haltOnFailure=false
+                                        """)
+
+                                        checkTestResult('Java', mavenStatus)
+
+                                    } else {
+
+                                        // Unit tests not required: compile only (Sonar needs target/classes)
+                                        sh """
+                                            export JAVA_HOME=/var/lib/jenkins/jdk-17.0.12
+                                            export PATH="\$JAVA_HOME/bin:\$PATH"
+
+                                            /var/lib/jenkins/apache-maven-3.8.8/bin/mvn -B -ntp \
+                                              clean test-compile
+                                        """
+                                    }
 
                                     echo "Running Java/Maven SonarQube analysis"
 
@@ -882,6 +938,10 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
                                 } else if (env.PROJECT_TYPE == "node") {
 
                                     def testFiles = requireChangedTests('Node.js', NODE_TEST_PATTERN)
+
+                                    // Empty list = unit tests not required: skip the jest run
+                                    // (an empty list would make jest run ALL tests)
+                                    if (testFiles) {
 
                                     // One path per line; read by xargs inside the container
                                     // (safe for spaces/quotes in file names)
@@ -928,6 +988,8 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
 
                                     checkTestResult('Node.js', testStatus)
 
+                                    } // end if (testFiles)
+
                                     echo "Running Node.js SonarQube analysis"
 
                                     runSonarScanner([
@@ -947,6 +1009,9 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
                                 } else if (env.PROJECT_TYPE == "python") {
 
                                     def testFiles = requireChangedTests('Python', PYTHON_TEST_PATTERN)
+
+                                    // Empty list = unit tests not required: skip venv + pytest
+                                    if (testFiles) {
 
                                     def pythonTestFiles = testFiles
                                         .collect { shellQuote(it) }
@@ -1068,6 +1133,8 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
 
                                         ls -lh coverage.xml
                                     """
+
+                                    } // end if (testFiles)
 
                                     echo "Running Python SonarQube analysis"
 
@@ -1257,7 +1324,9 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
 
                         updateJenkinsGitHubStatus(
                             'success',
-                            'Jenkins PR validation passed'
+                            env.UNIT_TESTS_NOT_REQUIRED == 'true' ?
+                                'Jenkins PR validation passed (unit tests not required: only non-code files changed)' :
+                                'Jenkins PR validation passed'
                         )
                     }
 
@@ -1377,6 +1446,20 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
             }
         }
     }
+}
+
+/*
+ * ---------------------------------------------------------
+ * Changed files that are NOT covered by the no-test patterns.
+ * Empty result (with a non-empty diff) = unit tests not required.
+ * ---------------------------------------------------------
+ */
+@NonCPS
+List<String> filesNeedingTests(String diffOutput, List patterns) {
+    return (diffOutput ?: '')
+        .readLines()
+        .collect { it.trim() }
+        .findAll { String f -> f && !patterns.any { p -> f ==~ (p as String) } }
 }
 
 /*
