@@ -382,10 +382,15 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
 
         def codeFiles = filesNeedingTests(allChanged, NO_TEST_PATTERNS)
 
-        if (allChanged && !codeFiles) {
+        // No code files left = unit tests not required. Covers two cases:
+        //  - only non-code files changed (README, Dockerfile, helm, ...)
+        //  - net diff is empty (commits cancel each other out, 0 files changed)
+        if (!codeFiles) {
             env.UNIT_TESTS_NOT_REQUIRED = 'true'
-            report.testResult = 'not required (only non-code files changed)'
-            echo "Only non-code files changed in this PR. ${label} unit tests are not required."
+            report.testResult = allChanged ?
+                'not required (only non-code files changed)' :
+                'not required (no file changes in this PR)'
+            echo "No code files changed in this PR. ${label} unit tests are not required."
             return []
         }
 
@@ -1325,7 +1330,7 @@ bash -e ${cmdFile} 2>&1 | tee ${logFile}
                         updateJenkinsGitHubStatus(
                             'success',
                             env.UNIT_TESTS_NOT_REQUIRED == 'true' ?
-                                'Jenkins PR validation passed (unit tests not required: only non-code files changed)' :
+                                'Jenkins PR validation passed (unit tests not required: no code files changed)' :
                                 'Jenkins PR validation passed'
                         )
                     }
